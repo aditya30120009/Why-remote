@@ -1,0 +1,160 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/miremote
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MiRemote"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.miremote"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.miremote"
+                  minSdk = 28
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildFeatures { compose = true }
+              composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+              implementation("androidx.activity:activity-compose:1.9.0")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.ui:ui")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+              <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+              <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"/>
+              <application
+                  android:label="Mi Remote"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/miremote/MainActivity.kt <<'EOF'
+          package com.example.miremote
+
+          import android.content.Context
+          import android.net.nsd.NsdManager
+          import android.net.nsd.NsdServiceInfo
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.Text
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.mutableStateListOf
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.unit.dp
+
+          class MainActivity : ComponentActivity() {
+              private lateinit var nsd: NsdManager
+              private val tvs = mutableStateListOf<String>()
+              private var listener: NsdManager.DiscoveryListener? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  nsd = getSystemService(Context.NSD_SERVICE) as NsdManager
+                  setContent { MaterialTheme { Screen(tvs) } }
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  val l = object : NsdManager.DiscoveryListener {
+                      override fun onServiceFound(info: NsdServiceInfo) {
+                          nsd.resolveService(info, object : NsdManager.ResolveListener {
+                              override fun onServiceResolved(r: NsdServiceInfo) {
+                                  val line = r.serviceName + "  " + (r.host?.hostAddress ?: "?")
+                                  runOnUiThread { if (line !in tvs) tvs.add(line) }
+                              }
+                              override fun onResolveFailed(i: NsdServiceInfo, e: Int) {}
+                          })
+                      }
+                      override fun onDiscoveryStarted(t: String) {}
+                      override fun onDiscoveryStopped(t: String) {}
+                      override fun onServiceLost(i: NsdServiceInfo) {}
+                      override fun onStartDiscoveryFailed(t: String, e: Int) {}
+                      override fun onStopDiscoveryFailed(t: String, e: Int) {}
+                  }
+                  listener = l
+                  nsd.discoverServices("_androidtvremote2._tcp", NsdManager.PROTOCOL_DNS_SD, l)
+              }
+
+              override fun onStop() {
+                  super.onStop()
+                  listener?.let { runCatching { nsd.stopServiceDiscovery(it) } }
+                  listener = null
+              }
+          }
+
+          @Composable
+          fun Screen(tvs: List<String>) {
+              Column(Modifier.padding(24.dp)) {
+                  Text("Mi Remote", style = MaterialTheme.typography.headlineMedium)
+                  Text("TVs found on Wi-Fi:", Modifier.padding(top = 16.dp))
+                  tvs.forEach { Text(it, Modifier.padding(top = 8.dp)) }
+              }
+          }
+          EOF
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MiRemote-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
