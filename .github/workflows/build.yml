@@ -1,0 +1,383 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/miremote
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MiRemote"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.miremote"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.miremote"
+                  minSdk = 28
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+              buildFeatures { compose = true }
+              composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+              implementation("androidx.activity:activity-compose:1.9.0")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.ui:ui")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+              <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"/>
+              <application
+                  android:label="Mi Remote"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/miremote/MainActivity.kt <<'EOF'
+          package com.example.miremote
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.bluetooth.BluetoothAdapter
+          import android.bluetooth.BluetoothDevice
+          import android.bluetooth.BluetoothHidDevice
+          import android.bluetooth.BluetoothHidDeviceAppSdpSettings
+          import android.bluetooth.BluetoothManager
+          import android.bluetooth.BluetoothProfile
+          import android.content.Context
+          import android.content.Intent
+          import android.hardware.Sensor
+          import android.hardware.SensorEvent
+          import android.hardware.SensorEventListener
+          import android.hardware.SensorManager
+          import android.os.Build
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.*
+          import androidx.compose.foundation.gestures.*
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.input.pointer.pointerInput
+          import androidx.compose.ui.unit.dp
+          import java.util.concurrent.Executor
+
+          fun hex(s: String): ByteArray =
+              s.trim().split(" ").map { it.toInt(16).toByte() }.toByteArray()
+
+          private val DESCRIPTOR = hex(
+              "05 01 09 06 A1 01 85 01 05 07 19 E0 29 E7 15 00 25 01 75 01 95 08 81 02 95 01 75 08 81 01 95 06 75 08 15 00 25 65 05 07 19 00 29 65 81 00 C0 " +
+              "05 01 09 02 A1 01 85 02 09 01 A1 00 05 09 19 01 29 03 15 00 25 01 95 03 75 01 81 02 95 01 75 05 81 03 05 01 09 30 09 31 09 38 15 81 25 7F 75 08 95 03 81 06 C0 C0 " +
+              "05 0C 09 01 A1 01 85 03 15 00 26 FF 03 19 00 2A FF 03 75 10 95 01 81 00 C0"
+          )
+
+          @SuppressLint("MissingPermission")
+          class MainActivity : ComponentActivity() {
+              private var hid: BluetoothHidDevice? = null
+              private var host: BluetoothDevice? = null
+              private var status by mutableStateOf("Starting...")
+              private val bonded = mutableStateListOf<BluetoothDevice>()
+
+              private val permLauncher = registerForActivityResult(
+                  ActivityResultContracts.RequestMultiplePermissions()
+              ) { setupHid() }
+
+              private val callback = object : BluetoothHidDevice.Callback() {
+                  override fun onConnectionStateChanged(device: BluetoothDevice?, state: Int) {
+                      runOnUiThread {
+                          if (state == BluetoothProfile.STATE_CONNECTED) {
+                              host = device
+                              status = "Connected to " + (device?.name ?: device?.address)
+                          } else if (host == device) {
+                              host = null
+                              status = "Disconnected. Tap the TV below to reconnect."
+                          }
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContent {
+                      MaterialTheme {
+                          RemoteScreen(
+                              status = status,
+                              devices = bonded,
+                              onConnect = { hid?.connect(it) },
+                              onDiscoverable = {
+                                  startActivity(
+                                      Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+                                          .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
+                                  )
+                              },
+                              onKey = { key(it) },
+                              onConsumer = { consumer(it) },
+                              onMove = { x, y -> mouse(x, y) },
+                              onClick = { click(it) },
+                              onAir = { airMouse(it) },
+                              onText = { typeText(it) }
+                          )
+                      }
+                  }
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      permLauncher.launch(
+                          arrayOf(
+                              Manifest.permission.BLUETOOTH_CONNECT,
+                              Manifest.permission.BLUETOOTH_ADVERTISE
+                          )
+                      )
+                  } else {
+                      setupHid()
+                  }
+              }
+
+              private fun setupHid() {
+                  val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                  if (adapter == null || !adapter.isEnabled) {
+                      status = "Turn Bluetooth on, then reopen the app"
+                      return
+                  }
+                  adapter.getProfileProxy(this, object : BluetoothProfile.ServiceListener {
+                      override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                          val h = proxy as BluetoothHidDevice
+                          hid = h
+                          val sdp = BluetoothHidDeviceAppSdpSettings(
+                              "Mi Remote", "Phone remote", "MiRemote",
+                              BluetoothHidDevice.SUBCLASS1_COMBO, DESCRIPTOR
+                          )
+                          val ok = h.registerApp(sdp, null, null, Executor { it.run() }, callback)
+                          runOnUiThread {
+                              bonded.clear()
+                              bonded.addAll(adapter.bondedDevices)
+                              status = if (ok) "Ready. Pair with your TV, then tap it below."
+                              else "This phone blocked Bluetooth remote mode."
+                          }
+                      }
+                      override fun onServiceDisconnected(profile: Int) {
+                          hid = null
+                      }
+                  }, BluetoothProfile.HID_DEVICE)
+              }
+
+              private fun send(id: Int, data: ByteArray) {
+                  val h = hid
+                  val d = host
+                  if (h != null && d != null) h.sendReport(d, id, data)
+              }
+
+              private fun key(code: Int, mod: Int = 0) {
+                  send(1, byteArrayOf(mod.toByte(), 0, code.toByte(), 0, 0, 0, 0, 0))
+                  send(1, ByteArray(8))
+              }
+
+              private fun consumer(usage: Int) {
+                  send(3, byteArrayOf((usage and 0xFF).toByte(), (usage shr 8).toByte()))
+                  send(3, byteArrayOf(0, 0))
+              }
+
+              private fun mouse(dx: Int, dy: Int, buttons: Int = 0) {
+                  send(2, byteArrayOf(buttons.toByte(), dx.coerceIn(-127, 127).toByte(), dy.coerceIn(-127, 127).toByte(), 0))
+              }
+
+              private fun click(button: Int) {
+                  mouse(0, 0, button)
+                  mouse(0, 0, 0)
+              }
+
+              private fun typeText(t: String) {
+                  Thread {
+                      for (c in t) {
+                          val (code, mod) = when (c) {
+                              in 'a'..'z' -> (0x04 + (c - 'a')) to 0
+                              in 'A'..'Z' -> (0x04 + (c - 'A')) to 2
+                              in '1'..'9' -> (0x1E + (c - '1')) to 0
+                              '0' -> 0x27 to 0
+                              ' ' -> 0x2C to 0
+                              '.' -> 0x37 to 0
+                              ',' -> 0x36 to 0
+                              '-' -> 0x2D to 0
+                              '/' -> 0x38 to 0
+                              '@' -> 0x1F to 2
+                              else -> continue
+                          }
+                          key(code, mod)
+                          Thread.sleep(20)
+                      }
+                  }.start()
+              }
+
+              private val gyro = object : SensorEventListener {
+                  override fun onSensorChanged(e: SensorEvent) {
+                      val dx = (-e.values[2] * 30).toInt()
+                      val dy = (-e.values[0] * 30).toInt()
+                      if (dx != 0 || dy != 0) mouse(dx, dy)
+                  }
+                  override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+              }
+
+              private fun airMouse(on: Boolean) {
+                  val sm = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+                  if (on) {
+                      sm.registerListener(gyro, sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE), SensorManager.SENSOR_DELAY_GAME)
+                  } else {
+                      sm.unregisterListener(gyro)
+                  }
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  airMouse(false)
+                  hid?.unregisterApp()
+              }
+          }
+
+          @Composable
+          fun RowScope.Btn(label: String, onTap: () -> Unit) {
+              Button(onClick = onTap, modifier = Modifier.weight(1f).padding(2.dp)) { Text(label) }
+          }
+
+          @Composable
+          fun RemoteScreen(
+              status: String,
+              devices: List<BluetoothDevice>,
+              onConnect: (BluetoothDevice) -> Unit,
+              onDiscoverable: () -> Unit,
+              onKey: (Int) -> Unit,
+              onConsumer: (Int) -> Unit,
+              onMove: (Int, Int) -> Unit,
+              onClick: (Int) -> Unit,
+              onAir: (Boolean) -> Unit,
+              onText: (String) -> Unit
+          ) {
+              var text by remember { mutableStateOf("") }
+              Column(
+                  Modifier.verticalScroll(rememberScrollState()).padding(16.dp)
+              ) {
+                  Text("Mi Remote", style = MaterialTheme.typography.headlineSmall)
+                  Text(status, Modifier.padding(vertical = 8.dp))
+                  Row { Btn("Make phone discoverable") { onDiscoverable() } }
+                  devices.forEach { d ->
+                      Row { Btn("Connect: " + (d.name ?: d.address)) { onConnect(d) } }
+                  }
+
+                  Spacer(Modifier.height(12.dp))
+                  Row { Spacer(Modifier.weight(1f)); Btn("UP") { onKey(0x52) }; Spacer(Modifier.weight(1f)) }
+                  Row { Btn("LEFT") { onKey(0x50) }; Btn("OK") { onKey(0x28) }; Btn("RIGHT") { onKey(0x4F) } }
+                  Row { Spacer(Modifier.weight(1f)); Btn("DOWN") { onKey(0x51) }; Spacer(Modifier.weight(1f)) }
+                  Row {
+                      Btn("Back") { onConsumer(0x0224) }
+                      Btn("Home") { onConsumer(0x0223) }
+                      Btn("Mute") { onConsumer(0xE2) }
+                  }
+                  Row {
+                      Btn("Vol -") { onConsumer(0xEA) }
+                      Btn("Vol +") { onConsumer(0xE9) }
+                      Btn("Play") { onConsumer(0xCD) }
+                      Btn("Power") { onConsumer(0x30) }
+                  }
+
+                  Box(
+                      Modifier.fillMaxWidth().height(110.dp).padding(vertical = 8.dp)
+                          .background(MaterialTheme.colorScheme.primaryContainer)
+                          .pointerInput(Unit) {
+                              detectTapGestures(onPress = {
+                                  onAir(true)
+                                  tryAwaitRelease()
+                                  onAir(false)
+                              })
+                          },
+                      contentAlignment = Alignment.Center
+                  ) { Text("HOLD = AIR MOUSE (point phone at TV)") }
+
+                  Box(
+                      Modifier.fillMaxWidth().height(180.dp)
+                          .background(MaterialTheme.colorScheme.surfaceVariant)
+                          .pointerInput(Unit) {
+                              detectDragGestures { change, drag ->
+                                  change.consume()
+                                  onMove((drag.x * 1.5f).toInt(), (drag.y * 1.5f).toInt())
+                              }
+                          }
+                          .pointerInput(Unit) { detectTapGestures(onTap = { onClick(1) }) },
+                      contentAlignment = Alignment.Center
+                  ) { Text("Touchpad (tap = click)") }
+                  Row {
+                      Btn("Left click") { onClick(1) }
+                      Btn("Right click") { onClick(2) }
+                  }
+
+                  OutlinedTextField(
+                      value = text,
+                      onValueChange = { text = it },
+                      label = { Text("Type on TV") },
+                      modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+                  )
+                  Row {
+                      Btn("Send") { onText(text); text = "" }
+                      Btn("Backspace") { onKey(0x2A) }
+                      Btn("Enter") { onKey(0x28) }
+                  }
+              }
+          }
+          EOF
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MiRemote-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
